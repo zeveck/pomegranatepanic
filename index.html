@@ -126,6 +126,7 @@
         }
         #report-btn:hover { filter: brightness(1.15); }
         #report-btn:focus-visible { outline: 3px solid #FFD700; outline-offset: 2px; }
+        .pad-focus { outline: 3px solid #FFD700; outline-offset: 2px; opacity: 1 !important; }
         body.on-title #report-btn, body.on-gameover #report-btn { display: block; }
         @media (pointer: coarse), (max-width: 600px), (max-height: 500px) {
             #report-btn { font-size: 13px; padding: 7px 11px; }
@@ -192,7 +193,7 @@
         const ctx = canvas.getContext('2d');
 
         // Version
-        const VERSION = 'v0.4.0';
+        const VERSION = 'v0.5.0';
 
         // Game constants
         const GRAVITY = 800; // Faster falling
@@ -457,6 +458,7 @@
         }
 
         function placeRamp(x, y) {
+            if (paused) { paused = false; return; } // A press while paused only resumes
             if (gameState !== 'playing' || !nextRamp) return;
 
             // Convert screen coordinates to world coordinates
@@ -1616,6 +1618,15 @@
             ctx.lineTo(x + Math.cos(rad) * len / 2, y + Math.sin(rad) * len / 2);
             ctx.stroke();
 
+            // With a controller there's no pointer: a dot marks the spot
+            if (pad.on) {
+                ctx.globalAlpha = 0.9;
+                ctx.fillStyle = '#fff';
+                ctx.beginPath();
+                ctx.arc(x, y, 4 * scale, 0, Math.PI * 2);
+                ctx.fill();
+            }
+
             ctx.restore();
         }
 
@@ -1750,8 +1761,9 @@
 
             // Border highlight
             ctx.shadowColor = 'transparent';
-            ctx.strokeStyle = 'rgba(255, 255, 255, 0.3)';
-            ctx.lineWidth = 2 * scale;
+            const picked = pad.on && pad.focus === 'go'; // The controller's highlight
+            ctx.strokeStyle = picked ? '#FFD700' : 'rgba(255, 255, 255, 0.3)';
+            ctx.lineWidth = (picked ? 4 : 2) * scale;
             ctx.stroke();
 
             // Button text
@@ -1759,7 +1771,8 @@
             ctx.font = `bold ${24 * scale}px Arial`;
             ctx.textAlign = 'center';
             ctx.textBaseline = 'middle';
-            ctx.fillText(text, x + w / 2, y + h / 2);
+            if (picked) drawPadText(`{bottom} ${text}`, x + w / 2, y + h / 2, 24 * scale, 'bold');
+            else ctx.fillText(text, x + w / 2, y + h / 2);
 
             ctx.restore();
 
@@ -1847,7 +1860,8 @@
             ctx.fillStyle = 'rgba(255, 255, 255, 0.6)';
             const instructionY = height * 0.62;
             const lineHeight = 26 * scale;
-            ctx.fillText('🎯 Tap to place ramps and guide the pomegranate', width / 2, instructionY);
+            if (pad.on) drawPadText('🎯 Left stick aims, {bottom} places a ramp, {options} pauses', width / 2, instructionY, 16 * scale);
+            else ctx.fillText('🎯 Tap to place ramps and guide the pomegranate', width / 2, instructionY);
             ctx.fillText('⬇️ Big drops trigger bounces for bonus points', width / 2, instructionY + lineHeight);
             ctx.fillText('🔥 Chain bounces for combos - avoid the flames!', width / 2, instructionY + lineHeight * 2);
 
@@ -1857,6 +1871,13 @@
             const btnX = (width - btnWidth) / 2;
             const btnY = height * 0.82;
             buttons.start = drawButton('START', btnX, btnY, btnWidth, btnHeight);
+
+            // Controllers
+            ctx.font = `${11 * scale}px Arial`;
+            ctx.fillStyle = 'rgba(255, 255, 255, 0.5)';
+            if (pad.on && !pad.standard) ctx.fillText('Controllers work best in Chrome or Edge', width / 2, btnY - 8 * scale);
+            else if (!pad.connected && navigator.getGamepads && matchMedia('(pointer: fine)').matches)
+                ctx.fillText('Controller? Press any button', width / 2, btnY - 8 * scale);
 
             // (The synapticnoise.com and GitHub links are HTML links in the lower corners)
 
@@ -2043,6 +2064,8 @@
             if (gameState === 'gameover') {
                 drawGameOver();
             }
+
+            if (paused) drawPaused();
         }
 
         // Input handling
@@ -2132,11 +2155,203 @@
             ghostPosition = null;
         });
 
+        // Controllers. In play the stick's place is the ghost ramp's place on the
+        // screen, so anywhere is one push away: the game soon gets too fast to
+        // steer a pointer. Buttons, by number: 0 bottom (✕ / A), 1 right (○ / B),
+        // 2 left, 4 to 7 the shoulders and triggers, 9 Options, 12 to 15 the d-pad.
+        const PAD_CONFIRM = 0, PAD_BACK = 1, PAD_OPTIONS = 9;
+        const PAD_PLACE = [0, 2, 4, 5, 6, 7]; // any of these places a ramp
+        const PAD_DIRS = { 12: 'up', 13: 'down', 14: 'left', 15: 'right' };
+        // Menus: where each direction goes from each button ('go' is START or PLAY AGAIN)
+        const PAD_NAV = {
+            'go': { up: 'report-btn', down: 'link-site', left: 'link-site', right: 'link-github' },
+            'report-btn': { down: 'go', left: 'go' },
+            'link-site': { up: 'go', right: 'link-github' },
+            'link-github': { up: 'go', left: 'link-site' },
+        };
+        const PAD_NAMES = {
+            ps: { bottom: '✕', options: 'Options' },
+            xbox: { bottom: 'A', options: 'Menu' },
+            nintendo: { bottom: 'B', options: '+' },
+        };
+        const pad = {
+            on: false, // the controller is what the player last used
+            connected: false, id: '', family: 'xbox', standard: true,
+            x: 0, y: 0, // aim, -1 to 1 across the screen and down it
+            held: [], dir: null, // buttons down, and the direction pushed in menus
+            focus: 'go', screen: null, waitLetGo: false,
+        };
+        let paused = false; // by the controller: true, or 'lost' if it came unplugged
+
+        function padOff() {
+            if (!pad.on) return;
+            pad.on = false;
+            ghostPosition = null;
+            canvas.style.cursor = '';
+        }
+        addEventListener('pointerdown', padOff, true);
+        // (Hiding the pointer can send a "move" that went nowhere)
+        addEventListener('pointermove', (e) => { if (e.movementX || e.movementY) padOff(); }, true);
+        addEventListener('keydown', (e) => {
+            if (e.ctrlKey || e.metaKey || e.altKey || e.key === 'Shift') return;
+            padOff();
+            if (paused && !inReport(e) && !reportOpen()) {
+                paused = false;
+                e.stopImmediatePropagation(); // A key only resumes
+            }
+        }, true);
+
+        // Every frame: read the controller, then do what was pressed
+        function updatePad() {
+            let p = null;
+            try { p = [...(navigator.getGamepads?.() || [])].find(q => q && q.connected); } catch {}
+            if (!p) {
+                if (pad.on && gameState === 'playing') paused = 'lost';
+                padOff();
+                pad.connected = false;
+                return;
+            }
+            const fresh = !pad.connected;
+            pad.connected = true;
+            pad.id = p.id;
+            pad.standard = p.mapping === 'standard';
+            // (Xbox first: its controllers are "wireless controllers" too)
+            pad.family = /045e|xbox|xinput/i.test(p.id) ? 'xbox'
+                : /057e|pro controller|joy-con/i.test(p.id) ? 'nintendo'
+                : /054c|dualsense|dualshock|playstation|wireless controller/i.test(p.id) ? 'ps' : 'xbox';
+
+            // Triggers count from a third of the way down, so a resting finger places nothing.
+            // The press that first shows the browser a controller does nothing else.
+            const held = Array.from(p.buttons, (b, i) => b.pressed && (b.value > 0.35 || (i !== 6 && i !== 7)));
+            const pressed = fresh ? [] : held.map((h, i) => h && !pad.held[i] ? i : -1).filter(i => i >= 0);
+            pad.held = held;
+
+            // Either stick aims, whichever is pushed further; menus use the left one.
+            // The stick's circle is stretched to the screen's rectangle, corners and all.
+            const [lx = 0, ly = 0, rx = 0, ry = 0] = p.axes;
+            const left = Math.hypot(lx, ly), right = pad.standard ? Math.hypot(rx, ry) : 0;
+            const [sx, sy] = right > left ? [rx, ry] : [lx, ly];
+            const len = Math.max(left, right);
+            const k = len > 0.12 ? Math.min(1, (len - 0.12) / 0.8) / Math.max(Math.abs(sx), Math.abs(sy)) : 0;
+            pad.x = sx * k;
+            pad.y = sy * k;
+            const dx = held[15] - held[14] || 0, dy = held[13] - held[12] || 0;
+            if (dx || dy) { pad.x = dx * 0.6; pad.y = dy * 0.6; }
+
+            // Menus: one push, one move, however the stick wobbles until it's let go
+            const was = pad.dir;
+            const dpad = PAD_DIRS[[12, 13, 14, 15].find(i => held[i])];
+            const pushed = left > (was ? 0.35 : 0.5);
+            pad.dir = dpad || (pushed && (was || (Math.abs(lx) > Math.abs(ly) ? (lx > 0 ? 'right' : 'left') : (ly > 0 ? 'down' : 'up')))) || null;
+            if (!pad.dir) pad.waitLetGo = false;
+
+            const wasOn = pad.on;
+            if (pressed.length || (!fresh && len > 0.25) || (fresh && held.some(Boolean))) {
+                pad.on = true;
+                canvas.style.cursor = 'none';
+            }
+            if (!pad.on) return;
+
+            if (reportOpen()) { // The form needs a keyboard: the controller only closes it
+                if (pressed.includes(PAD_BACK)) reportEl().close();
+                pad.waitLetGo = true;
+                return;
+            }
+            if (pad.screen !== gameState) { // A new screen ignores a stick still held from the last one
+                pad.screen = gameState;
+                pad.focus = 'go';
+                pad.waitLetGo = true;
+            }
+
+            if (gameState === 'playing') {
+                const m = 20 * scale;
+                ghostPosition = { x: width / 2 + pad.x * (width / 2 - m), y: height / 2 + pad.y * (height / 2 - m) };
+                for (const i of pressed) {
+                    if (i === PAD_OPTIONS) paused = !paused;
+                    else if (i === PAD_BACK) paused = false;
+                    else if (PAD_PLACE.includes(i)) placeRamp(ghostPosition.x, ghostPosition.y);
+                }
+                return;
+            }
+
+            // Title and game over (once it has faded in, past any press meant for a ramp)
+            if (gameState === 'gameover' && gameOverFadeIn < 1) return;
+            if (pad.dir && pad.dir !== was && !pad.waitLetGo) {
+                const to = PAD_NAV[pad.focus][pad.dir];
+                if (to && (to === 'go' || document.getElementById(to)?.getClientRects().length)) pad.focus = to;
+            }
+            // (A press that takes over from the mouse or keys only shows the highlight)
+            if (wasOn && pressed.includes(PAD_CONFIRM)) {
+                if (pad.focus === 'go') initGame();
+                else document.getElementById(pad.focus).click();
+            }
+        }
+
+        // A centered line of text with buttons in it: "{bottom} places a ramp"
+        function drawPadText(str, x, y, size, weight = '') {
+            ctx.save();
+            const parts = str.split(/[{}]/).map((s, i) => {
+                const button = i % 2 === 1, label = button ? PAD_NAMES[pad.family][s] : s;
+                const font = button ? `bold ${size * 0.75}px Arial` : `${weight} ${size}px Arial`;
+                ctx.font = font;
+                const w = ctx.measureText(label).width;
+                return { button, label, font, w: button ? Math.max(size * 1.25, label.length > 1 ? w + size * 0.7 : 0) : w };
+            });
+            let at = x - parts.reduce((n, p) => n + p.w, 0) / 2;
+            ctx.textBaseline = 'middle';
+            ctx.textAlign = 'center';
+            const color = ctx.fillStyle;
+            for (const { button, label, font, w } of parts) {
+                const cx = at + w / 2;
+                at += w;
+                if (button) {
+                    ctx.beginPath();
+                    ctx.roundRect(cx - w / 2, y - size * 0.625, w, size * 1.25, size * 0.625);
+                    ctx.fillStyle = '#1a1a2e';
+                    ctx.fill();
+                    ctx.strokeStyle = ctx.fillStyle = '#fff';
+                    ctx.lineWidth = size * 0.08;
+                    ctx.stroke();
+                } else ctx.fillStyle = color;
+                if (label === '✕') { // Drawn: many fonts don't have it
+                    const r = size * 0.25;
+                    ctx.lineWidth = size * 0.13;
+                    ctx.beginPath();
+                    ctx.moveTo(cx - r, y - r); ctx.lineTo(cx + r, y + r);
+                    ctx.moveTo(cx + r, y - r); ctx.lineTo(cx - r, y + r);
+                    ctx.stroke();
+                } else {
+                    ctx.font = font;
+                    ctx.fillText(label, cx, y);
+                }
+            }
+            ctx.restore();
+        }
+
+        function drawPaused() {
+            ctx.fillStyle = 'rgba(0, 0, 0, 0.7)';
+            ctx.fillRect(0, 0, width, height);
+            ctx.fillStyle = '#fff';
+            ctx.textAlign = 'center';
+            ctx.font = `bold ${48 * scale}px Arial`;
+            ctx.fillText('PAUSED', width / 2, height / 2 - 30 * scale);
+            ctx.font = `${18 * scale}px Arial`;
+            if (pad.on) drawPadText('Press {bottom} to carry on', width / 2, height / 2 + 20 * scale, 18 * scale);
+            else ctx.fillText('Click, tap or press a key to carry on', width / 2, height / 2 + 20 * scale);
+            if (paused === 'lost' && !pad.connected) {
+                ctx.fillStyle = '#FFD700';
+                ctx.fillText('Controller disconnected', width / 2, height / 2 + 55 * scale);
+            }
+        }
+
         // Game loop
         let lastTime = 0;
         function gameLoop(timestamp) {
             const dt = Math.min((timestamp - lastTime) / 1000, 0.1); // Cap delta time
             lastTime = timestamp;
+
+            updatePad();
+            for (const id in PAD_NAV) document.getElementById(id)?.classList.toggle('pad-focus', pad.on && pad.focus === id);
 
             // While the bug report form is open, the game stands still
             // (and the canvas keeps the picture sent with the report)
@@ -2145,7 +2360,7 @@
                 return;
             }
 
-            update(dt);
+            if (!paused) update(dt);
             draw();
             document.body.classList.toggle('on-title', gameState === 'title');
             document.body.classList.toggle('on-gameover', gameState === 'gameover' && gameOverFadeIn > 0.5);
@@ -2189,6 +2404,7 @@
                 state: flat(JSON.stringify({
                     screen: gameState, score, time: Math.round(gameTime), speed: +speedMultiplier.toFixed(2),
                     seeds: collectedSeeds, golden: isGoldenPom, combo: comboCount, falling: fallingIntoFire,
+                    controller: pad.connected ? pad.id : undefined,
                 })),
                 errors: errors.join(' | ') || 'none',
             });

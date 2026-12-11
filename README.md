@@ -35,6 +35,16 @@ Then visit `http://localhost:8080`
 
 - **Mobile**: Drag to position, release to place. Tap to restart.
 - **Desktop**: Click to place. Click to restart.
+- **Controller**: Plug one in and press any button (best in Chrome or Edge).
+
+  | Action | PlayStation | Xbox | Nintendo |
+  |---|---|---|---|
+  | Aim the ramp (the stick's position is the ramp's position on the screen) | Left or right stick, d-pad | Left or right stick, d-pad | Left or right stick, d-pad |
+  | Place it | ✕ (or □, L1, R1, L2, R2) | A (or X, LB, RB, LT, RT) | B (or Y, L, R, ZL, ZR) |
+  | Pause and carry on | Options | Menu | + |
+  | Title and game over screens | Left stick or d-pad, then ✕ | Left stick or d-pad, then A | Left stick or d-pad, then B |
+  | Close the bug report form | ○ | B | A |
+
 - **Report a bug**: Ctrl+Shift+F, or the 'Report a bug' button on the title and game over screens.
 
 ## Tech Stack
@@ -45,4 +55,4 @@ Then visit `http://localhost:8080`
 
 ## Version
 
-v0.4.0
+v0.5.0

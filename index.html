@@ -2128,7 +2128,8 @@
         document.addEventListener('keydown', (e) => {
             if (inReport(e) || reportOpen()) return;   // typing in the bug report
             if (e.ctrlKey || e.metaKey || e.altKey) return;   // shortcuts aren't game keys
-            if (e.key === 'p' || e.key === 'P') {
+            // P collects a seed: a test key, only with ?debug in the address
+            if ((e.key === 'p' || e.key === 'P') && new URLSearchParams(location.search).has('debug')) {
                 if (gameState === 'playing' && collectedSeeds < MAX_SEEDS) {
                     // Create a fake seed at pom position and collect it
                     const fakeSeed = {

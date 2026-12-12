@@ -193,7 +193,7 @@
         const ctx = canvas.getContext('2d');
 
         // Version
-        const VERSION = 'v0.5.0';
+        const VERSION = 'v0.5.1';
 
         // Game constants
         const GRAVITY = 800; // Faster falling
@@ -976,14 +976,10 @@
             const seedBonus = collectedSeeds * 1000 * (isGoldenPom ? 2 : 1);
             bonusScore += seedBonus;
 
-            // Speed boost: +1x per seed collected
-            speedMultiplier += 1;
-
             // Visual feedback - floating text showing progress and points
             const screenY = seed.y - cameraY;
             addFloatingText(seed.x, screenY - 40, `SEED ${collectedSeeds}/6`);
             addFloatingText(seed.x, screenY - 20, `+${seedBonus}`);
-            addFloatingText(seed.x, screenY, '+1x SPEED!');
 
             // Create sparkle burst effect
             createSeedCollectEffect(seed.x, screenY);

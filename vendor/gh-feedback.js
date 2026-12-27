@@ -53,6 +53,9 @@ const STYLES = `
     line-height: 1.5;
   }
 
+  /* Browsers don't let buttons inherit the font: these follow the form's. */
+  button { font-family: inherit; }
+
   :host([theme="dark"]) {
     --_primary: var(--gh-feedback-primary, #238636);
     --_primary-hover: var(--gh-feedback-primary-hover, #2ea043);
@@ -338,6 +341,27 @@ const STYLES = `
   }
   .field textarea { resize: vertical; }
 
+  /* With a controller (the gamepad attribute) */
+  .pad-focus { outline: 3px solid var(--_popup-accent) !important; outline-offset: 2px; }
+  .pad-hints { margin-top: 10px; font-size: 12px; opacity: 0.85; text-align: center; }
+  .pad-hints[hidden] { display: none; }
+  .pad-hints b { font-weight: 600; }
+
+  /* Speaking the report (the voice attribute) */
+  .voice-row { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; flex-wrap: wrap; }
+  .voice-row[hidden] { display: none; }
+  .voice-btn {
+    display: inline-flex; align-items: center; gap: 6px; padding: 5px 12px; border-radius: 999px;
+    border: 1px solid var(--_border); background: transparent; color: inherit; cursor: pointer; font-size: 13px;
+  }
+  .voice-btn svg { width: 14px; height: 14px; }
+  .voice-btn.listening { border-color: var(--_error); color: var(--_error); }
+  .voice-btn.listening .voice-dot { animation: ghf-pulse 1s ease-in-out infinite; }
+  .voice-btn:focus-visible { outline: 2px solid var(--_popup-accent); outline-offset: 2px; }
+  .voice-btn:disabled { opacity: 0.5; cursor: default; }
+  .voice-note { font-size: 11px; opacity: 0.75; }
+  @keyframes ghf-pulse { 50% { opacity: 0.3; } }
+
   .char-count {
     font-size: 11px;
     color: var(--_border);
@@ -452,6 +476,25 @@ function dataUrlToBlob(url) {
   return new Blob([bytes], { type });
 }
 
+/** Proxy and direct modes: clip the context to fit (each value, then the last rows), as worker.js does. */
+function fitContext(ctx) {
+  // Never cut a character in two (an emoji is two UTF-16 units).
+  const clip = (s, n) => {
+    if (s.length <= n) return s;
+    let end = n - 1;
+    if (/[\uD800-\uDBFF]/.test(s[end - 1])) end--;
+    return s.slice(0, end) + '…';
+  };
+  const text = (v) => {
+    if (typeof v === 'string') return v;
+    try { return JSON.stringify(v) ?? String(v); } catch { return String(v); } // circular, BigInt
+  };
+  const rows = Object.entries(ctx).slice(0, 40)
+    .map(([k, v]) => [clip(String(k), 60), clip(text(v), 1500)]);
+  while (rows.length && JSON.stringify(Object.fromEntries(rows)).length > 8000) rows.pop();
+  return Object.fromEntries(rows);
+}
+
 /** Normalise what getScreenshot() returned to an image Blob, or null. */
 async function toImageBlob(value) {
   const v = await value;
@@ -473,9 +516,72 @@ async function toPng(blob) {
     canvas.toBlob(b => (b ? resolve(b) : reject(new Error('PNG encode failed'))), 'image/png'));
 }
 
+/**
+ * Proxy mode with send-screenshot: the picture as a JPEG Blob, at most 1280 px
+ * on its longer side, made smaller until it's under maxBytes (the bundled
+ * worker takes 1 MB; small keeps its work light).
+ */
+async function toUploadBlob(blob, maxBytes = 800_000) {
+  const bmp = await createImageBitmap(blob);
+  try {
+    for (const [side, quality] of [[1280, 0.8], [1024, 0.72], [800, 0.65], [640, 0.6]]) {
+      const scale = Math.min(1, side / Math.max(bmp.width, bmp.height));
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.max(1, Math.round(bmp.width * scale));
+      canvas.height = Math.max(1, Math.round(bmp.height * scale));
+      const g = canvas.getContext('2d');
+      g.fillStyle = '#fff';             // JPEG has no transparency
+      g.fillRect(0, 0, canvas.width, canvas.height);
+      g.drawImage(bmp, 0, 0, canvas.width, canvas.height);
+      const jpeg = await new Promise(r => canvas.toBlob(r, 'image/jpeg', quality));
+      if (jpeg && jpeg.type === 'image/jpeg' && jpeg.size <= maxBytes) return jpeg;
+    }
+    return null;
+  } finally { bmp.close?.(); }
+}
+
 function canCopyImage() {
   return typeof ClipboardItem !== 'undefined' && !!navigator.clipboard?.write &&
     (typeof ClipboardItem.supports !== 'function' || ClipboardItem.supports('image/png'));
+}
+
+const MIC_ICON = '<svg class="voice-dot" viewBox="0 0 24 24" fill="currentColor"><path d="M12 14a3 3 0 0 0 3-3V5a3 3 0 0 0-6 0v6a3 3 0 0 0 3 3zm5-3a5 5 0 0 1-10 0H5a7 7 0 0 0 6 6.92V21h2v-3.08A7 7 0 0 0 19 11h-2z"/></svg>';
+
+/** The browser's speech-to-text, where it has one (Chrome, Edge, Safari). */
+function speechApi() {
+  return typeof window !== 'undefined' ? (window.SpeechRecognition || window.webkitSpeechRecognition || null) : null;
+}
+
+// What a controller's buttons are called (the standard mapping's numbers), on a
+// PlayStation pad and on the rest (Xbox-style).
+const PAD_NAMES = {
+  ps: { a: '✕', b: '○', x: '□', y: '△', start: 'Options' },
+  nintendo: { a: 'B', b: 'A', x: 'Y', y: 'X', start: '+' },   // by position: bottom is B there
+  xbox: { a: 'A', b: 'B', x: 'X', y: 'Y', start: 'Menu' },
+};
+const padKind = (id = '') => /045e|xbox|xinput/i.test(id) ? 'xbox'
+  : /054c|dualsense|dualshock|playstation|wireless controller/i.test(id) ? 'ps'
+  : /057e|pro controller|joy-con/i.test(id) ? 'nintendo' : 'xbox';
+const PAD = { A: 0, B: 1, X: 2, Y: 3, START: 9, UP: 12, DOWN: 13, LEFT: 14, RIGHT: 15 };
+
+const BROWSER_NOTE = 'Your browser may send what you say to its maker to turn it into text.';
+const shadowFieldsDisabled = (el) => el.shadowRoot?.querySelector('#ghf-desc')?.disabled;
+
+/**
+ * A title from the description, typed or spoken: its first sentence or line, cut
+ * at a word to fit. Speech has no full stops: then, about the first eight words.
+ */
+function titleFromText(text, max = 80, words = 8) {
+  // Its first line, without a list's number or dash; then up to its first full stop.
+  // (No lookbehind: Safari before 16.4 can't read a file with one.)
+  const line = text.trim().replace(/^(?:(?:\d+[.)]|[-*•…]|\.{2,})\s+)+/, '').split(/[\r\n]/)[0].trim();
+  let first = (line.match(/^.*?[.!?]+(?=\s|$)/) || [line])[0];
+  const all = first.split(/\s+/);
+  const more = !/[.!?]$/.test(first) && all.length > words;
+  first = (more ? all.slice(0, words).join(' ') : first).replace(/[.!?]+$/, '');
+  if (first.length + (more ? 1 : 0) <= max) return more ? first + '…' : first;
+  const cut = first.slice(0, max - 1);
+  return (cut.includes(' ') ? cut.slice(0, cut.lastIndexOf(' ')) : cut) + '…';
 }
 
 /** Stop "@name" from pinging a GitHub user (a zero-width space after the @). */
@@ -507,7 +613,7 @@ function esc(str) {
 
 class GhFeedback extends HTMLElement {
   static get observedAttributes() {
-    return ['repo', 'endpoint', 'token', 'position', 'theme', 'labels', 'button-text', 'trigger', 'no-severity', 'no-type-icons', 'icon', 'size', 'color', 'popup-color', 'types', 'border-color', 'border-width', 'border-radius', 'mode', 'template', 'template-field'];
+    return ['repo', 'endpoint', 'send-screenshot', 'voice', 'voice-lang', 'gamepad', 'token', 'position', 'theme', 'labels', 'button-text', 'trigger', 'no-severity', 'no-type-icons', 'icon', 'size', 'color', 'popup-color', 'types', 'border-color', 'border-width', 'border-radius', 'mode', 'template', 'template-field', 'heading'];
   }
 
   constructor() {
@@ -714,6 +820,70 @@ class GhFeedback extends HTMLElement {
    */
   close() { this._close(); }
 
+  /** Whether the form offers speaking (the voice attribute, and a browser that can). */
+  get canSpeak() { return this._canSpeak(); }
+  /** Whether it's listening now. */
+  get isListening() { return !!this._listening; }
+
+  /** Start listening: what's said is added to the description as it's heard. */
+  startVoice() {
+    const Api = speechApi();
+    const desc = this.shadowRoot?.querySelector('#ghf-desc');
+    if (!this._canSpeak() || !this._isOpen || this._listening || !desc || desc.disabled) return false;
+    let rec;
+    try { rec = new Api(); } catch { return false; }
+    // Android's continuous mode repeats earlier words in each result: one phrase at a time there.
+    rec.continuous = !/Android/i.test(navigator.userAgent);
+    rec.interimResults = true;
+    rec.lang = this.getAttribute('voice-lang') || document.documentElement.lang || navigator.language || 'en-US';
+    const before = desc.value.replace(/\s+$/, '');
+    const title = this.shadowRoot.querySelector('#ghf-title');
+    let lastSet = desc.value, heard = '', autoTitle = title && (!title.value.trim() || title.value === this._autoTitle) ? title.value : null;
+    rec.onresult = (e) => {
+      if (this._rec !== rec) return;
+      let text = '';
+      for (let i = 0; i < e.results.length; i++) text += ' ' + e.results[i][0].transcript.trim();
+      heard = text.replace(/\s+/g, ' ').trim();
+      // The reporter typed since: never undo it (the browser's later guesses are let go).
+      if (desc.value !== lastSet) return;
+      desc.value = ((before ? before + ' ' : '') + heard).slice(0, 2000);
+      lastSet = desc.value;
+      desc.dispatchEvent(new Event('input'));
+      // An empty title follows the first sentence, until the reporter types one.
+      if (title && autoTitle !== null && title.value === autoTitle && heard) title.value = autoTitle = this._autoTitle = titleFromText(desc.value);
+    };
+    rec.onerror = (e) => {
+      if (this._rec !== rec) return;
+      const why = { 'not-allowed': 'The microphone is blocked, or needs a tap or click on Speak first: allow it for this site to speak your report.',
+        'service-not-allowed': 'Speaking isn\'t available in this browser: type your report instead.',
+        'audio-capture': 'No microphone was found.',
+        network: 'Speaking isn\'t working in this browser: type your report instead.' }[e.error];
+      // A browser with the API but no service behind it (Brave, say) always fails:
+      // the button goes, for this visit.
+      if (e.error === 'network' || e.error === 'service-not-allowed') {
+        this._browserVoiceFailed = true;
+        const row = this.shadowRoot.querySelector('.voice-row');
+        if (row) row.hidden = true;
+      }
+      if (why) this._showError(why);
+    };
+    rec.onend = () => {
+      if (this._rec !== rec) return;
+      this._rec = null;
+      this._setListening(false);
+    };
+    try { rec.start(); } catch { return false; }
+    this._rec = rec;
+    this._setListening(true);
+    return true;
+  }
+
+  /** Stop listening, keeping what was heard. */
+  stopVoice() {
+    if (!this._rec) return;
+    try { this._rec.stop(); } catch { this._abortVoice(); }
+  }
+
   /**
    * Toggle the feedback popup open/closed programmatically.
    * Use with trigger="none" to control the popup from your own toggle button:
@@ -744,6 +914,7 @@ class GhFeedback extends HTMLElement {
 
     const pos = this._getPosition();
     const buttonText = this.getAttribute('button-text');
+    const heading = this.getAttribute('heading') || 'Send Feedback';
     const triggerType = this._getTriggerType();
     const showSeverity = !this.hasAttribute('no-severity');
     const text = buttonText || '';
@@ -843,11 +1014,11 @@ class GhFeedback extends HTMLElement {
       <style>${STYLES}</style>
       ${triggerHtml}
       <div class="backdrop" part="backdrop"></div>
-      <div class="popup${popupPosClass}" role="dialog" aria-label="Send feedback" part="popup">
+      <div class="popup${popupPosClass}" role="dialog" aria-labelledby="ghf-heading" part="popup">
         <div class="form-view">
           <div class="header">
-            <h2>Send Feedback</h2>
-            <button class="close-btn" aria-label="Close">&times;</button>
+            <h2 id="ghf-heading">${esc(heading)}</h2>
+            <button class="close-btn" data-closes aria-label="Close">&times;</button>
           </div>
           <div class="type-selector${types.length > 3 ? ' multi-row' : ''}">
             ${types.map(key => {
@@ -863,7 +1034,11 @@ class GhFeedback extends HTMLElement {
             <input type="text" id="ghf-title" required maxlength="120" placeholder="Brief summary">
           </div>
           <div class="field">
-            <label for="ghf-desc">Description</label>
+            <label for="ghf-desc">Description</label>${this._canSpeak() ? `
+            <div class="voice-row">
+              <button class="voice-btn" type="button" aria-describedby="ghf-voice-note">${MIC_ICON}<span class="voice-label">Speak</span></button>
+              <span class="voice-note" id="ghf-voice-note">${BROWSER_NOTE}</span>
+            </div>` : ''}
             <textarea id="ghf-desc" maxlength="2000" rows="4" placeholder="Details (optional, supports markdown)"></textarea>
             <div class="char-count">0 / 2000</div>
           </div>
@@ -873,12 +1048,14 @@ class GhFeedback extends HTMLElement {
             <button class="shot-remove" type="button">Remove</button>
           </div>
           <div class="error-msg" role="alert"></div>
-          <button class="submit-btn" type="button">${this._submitLabel()}</button>${this._getMode() === 'link' ? `
+          <button class="submit-btn" type="button">${this._submitLabel()}</button>${this.hasAttribute('gamepad') ? `
+          <div class="pad-hints" hidden aria-hidden="true"></div>` : ''}${this._getMode() === 'link' ? `
           <div class="link-hint">Opens GitHub to finish your report (you'll need a GitHub account).</div>` : ''}
         </div>
         <div class="success-msg" style="display:none">
           <div class="check">&#10003;</div>
-          <div class="success-text"></div>
+          <div class="success-text"></div>${this.hasAttribute('gamepad') ? `
+          <div class="pad-hints pad-done" hidden aria-hidden="true"></div>` : ''}
         </div>
       </div>
     `;
@@ -910,6 +1087,11 @@ class GhFeedback extends HTMLElement {
 
     backdrop.addEventListener('click', () => this._close());
     closeBtn.addEventListener('click', () => this._close());
+    // Typing in the description while listening stops it, so the next words heard never undo the typing.
+    descTextarea.addEventListener('input', (e) => { if (e.isTrusted && this._listening) this.stopVoice(); });
+    shadow.querySelector('.voice-btn')?.addEventListener('click', () => {
+      if (this._listening) this.stopVoice(); else this.startVoice();
+    });
 
     typePills.forEach(pill => {
       pill.addEventListener('click', () => {
@@ -950,10 +1132,15 @@ class GhFeedback extends HTMLElement {
     });
   }
 
-  /** Link mode: ask the page for a screenshot now, before the popup covers anything. */
+  /** Proxy mode with send-screenshot. */
+  _sendsScreenshot() {
+    return this._getMode() === 'proxy' && this.hasAttribute('send-screenshot');
+  }
+
+  /** Link mode (or proxy mode with send-screenshot): ask the page for a screenshot now, before the popup covers anything. */
   _captureScreenshot() {
     this._clearScreenshot();
-    if (this._getMode() !== 'link' || typeof this.getScreenshot !== 'function') return;
+    if ((this._getMode() !== 'link' && !this._sendsScreenshot()) || typeof this.getScreenshot !== 'function') return;
     let result;
     try { result = this.getScreenshot(); } catch { return; }
     const shot = toImageBlob(result).catch(() => null);
@@ -1065,6 +1252,7 @@ class GhFeedback extends HTMLElement {
       }
     };
     shadow.addEventListener('keydown', this._focusTrapHandler);
+    this._startPad();
 
     this.dispatchEvent(new CustomEvent('gh-feedback:open', { bubbles: true, composed: true }));
   }
@@ -1077,6 +1265,8 @@ class GhFeedback extends HTMLElement {
     const popup = shadow.querySelector('.popup');
 
     this._isOpen = false;
+    this._stopPad();
+    this._abortVoice();
     clearTimeout(this._focusTimer);
     this._focusTimer = null;
     if (trigger) trigger.setAttribute('aria-expanded', 'false');
@@ -1139,6 +1329,124 @@ class GhFeedback extends HTMLElement {
     this.dispatchEvent(new CustomEvent('gh-feedback:close', { bubbles: true, composed: true }));
   }
 
+  /** gamepad: while open, the form reads the controller itself. */
+  _startPad() {
+    if (!this.hasAttribute('gamepad') || this._padRaf || typeof navigator === 'undefined' || !navigator.getGamepads) return;
+    this._padPrev = null;          // the first look only notes what's held, so the press that opened it does nothing here
+    this._padBDown = false;
+    this._padAClose = null;
+    this._padStartOnDone = false;
+    this._padRepeat = null;
+    const loop = (t) => {
+      if (!this._isOpen) { this._padRaf = null; return; }
+      this._padRaf = requestAnimationFrame(loop);
+      try { this._padTick(t); } catch { /* a controller hiccup never breaks the form */ }
+    };
+    this._padRaf = requestAnimationFrame(loop);
+  }
+
+  _stopPad() {
+    if (this._padRaf) cancelAnimationFrame(this._padRaf);
+    this._padRaf = null;
+    this._padTalking = false;
+    this.shadowRoot?.querySelectorAll('.pad-focus').forEach(el => el.classList.remove('pad-focus'));
+  }
+
+  _padTick(now) {
+    // Only controllers with the standard layout: on another (Firefox with some
+    // pads, a wheel) the buttons mean other things, and a press could close the form.
+    const pads = Array.from(navigator.getGamepads() || []).filter(p => p && p.connected !== false && p.mapping === 'standard');
+    const down = new Set();
+    for (const p of pads) {
+      p.buttons.forEach((b, i) => { if (b.pressed || b.value > 0.5) down.add(i); });
+      const [ax = 0, ay = 0] = p.axes || [];
+      if (ay < -0.6) down.add(PAD.UP); else if (ay > 0.6) down.add(PAD.DOWN);
+      if (ax < -0.6) down.add(PAD.LEFT); else if (ax > 0.6) down.add(PAD.RIGHT);
+    }
+    // The names of the controller last used (else the first).
+    const used = pads.find(p => p.buttons.some(b => b.pressed)) || pads[0];
+    if (used) this._padKind = padKind(used.id);
+    if (pads.length) this._showPadHints(this._padKind || 'xbox');
+    const prev = this._padPrev;
+    this._padPrev = down;
+    if (!prev) return;
+    const pressed = (b) => down.has(b) && !prev.has(b);
+    const released = (b) => !down.has(b) && prev.has(b);
+    const shadow = this.shadowRoot;
+    const submitBtn = shadow.querySelector('.submit-btn');
+    const success = shadow.querySelector('.success-msg')?.style.display === 'block';
+
+    // B (and Start on the "filed" screen) close as they're let go: the page has
+    // seen them held all along, so letting go never reads as a press there.
+    if (pressed(PAD.B)) this._padBDown = true;   // pressed here, not already held as it opened
+    if (released(PAD.B) && this._padBDown) return this._close();
+    // Hold Y to talk.
+    if (pressed(PAD.Y) && !success && this.startVoice()) this._padTalking = true;
+    if (released(PAD.Y) && this._padTalking) { this._padTalking = false; this.stopVoice(); }
+    // Only a Start pressed on the "filed" screen closes it (not the one that sent it).
+    if (success && pressed(PAD.START)) this._padStartOnDone = true;
+    if (!success) this._padStartOnDone = false;
+    if (success && released(PAD.START) && this._padStartOnDone) return this._close();
+    if (!success && pressed(PAD.START) && submitBtn && !submitBtn.disabled) submitBtn.click();
+    // X: stops speaking if it's on; otherwise clears the description.
+    if (pressed(PAD.X) && !success) {
+      const desc = shadow.querySelector('#ghf-desc');
+      if (this._listening) this._abortVoice();
+      else if (desc && !desc.disabled) {
+        desc.value = '';
+        desc.dispatchEvent(new Event('input'));
+        // A title made from those words goes too; one the reporter typed stays.
+        const title = shadow.querySelector('#ghf-title');
+        if (title && title.value === this._autoTitle) title.value = '';
+      }
+    }
+    if (pressed(PAD.A)) {
+      const el = shadow.activeElement;
+      // A button that closes the form waits for A to be let go too, as B does.
+      if (el && 'closes' in el.dataset) this._padAClose = el;
+      else if (el && (el.tagName === 'BUTTON' || el.tagName === 'A')) el.click();
+      else if (el && (el.id === 'ghf-desc' || el.id === 'ghf-title') && this._canSpeak()) {
+        if (this._listening) this.stopVoice(); else this.startVoice();
+      }
+    }
+    if (released(PAD.A) && this._padAClose) {
+      const el = this._padAClose;
+      this._padAClose = null;
+      if (el === shadow.activeElement) return el.click();
+    }
+    // The d-pad or a stick moves between the form's parts, repeating while held.
+    const dir = [PAD.UP, PAD.LEFT].some(b => down.has(b)) ? -1 : [PAD.DOWN, PAD.RIGHT].some(b => down.has(b)) ? 1 : 0;
+    if (!dir) { this._padRepeat = null; return; }
+    if (this._padRepeat && this._padRepeat.dir === dir && now < this._padRepeat.next) return;
+    this._padRepeat = { dir, next: now + (this._padRepeat?.dir === dir ? 150 : 400) };
+    this._padMove(dir);
+  }
+
+  _padMove(dir) {
+    const shadow = this.shadowRoot;
+    const focusable = this._getFocusableElements();
+    if (!focusable.length) return;
+    const i = focusable.indexOf(shadow.activeElement);
+    const next = focusable[i === -1 ? 0 : (i + dir + focusable.length) % focusable.length];
+    shadow.querySelectorAll('.pad-focus').forEach(el => el.classList.remove('pad-focus'));
+    next.focus();
+    next.classList.add('pad-focus');
+  }
+
+  _showPadHints(kind) {
+    const n = PAD_NAMES[kind];
+    const done = this.shadowRoot?.querySelector('.pad-done');
+    if (done) { done.innerHTML = `<b>${n.start}</b> or <b>${n.b}</b> to close`; done.hidden = false; }
+    const hints = this.shadowRoot?.querySelector('.pad-hints');
+    if (!hints || (!hints.hidden && hints.dataset.kind === kind)) return;
+    const parts = [];
+    if (this._canSpeak()) parts.push(`Hold <b>${n.y}</b> to talk`);
+    parts.push(`<b>${n.a}</b> to press`, `<b>${n.x}</b> to clear`, `<b>${n.start}</b> to send`, `<b>${n.b}</b> to close`);
+    hints.innerHTML = parts.join(' · ');
+    hints.dataset.kind = kind;
+    hints.hidden = false;
+  }
+
   _getFocusableElements() {
     const shadow = this.shadowRoot;
     const popup = shadow.querySelector('.popup');
@@ -1146,6 +1454,31 @@ class GhFeedback extends HTMLElement {
     return Array.from(popup.querySelectorAll(
       'a[href], button:not([disabled]), input:not([disabled]), textarea:not([disabled])'
     )).filter(el => el.getClientRects().length > 0);
+  }
+
+  _canSpeak() {
+    return this.hasAttribute('voice') && !!speechApi() && !this._browserVoiceFailed;
+  }
+
+
+  /** Stop listening at once, dropping anything not yet heard (closing, resetting, sending). */
+  _abortVoice() {
+    const rec = this._rec;
+    this._rec = null;
+    if (rec) { try { rec.abort(); } catch { /* already stopped */ } }
+    this._setListening(false);
+  }
+
+  _setListening(on) {
+    if (!!this._listening === on) return;
+    this._listening = on;
+    const btn = this.shadowRoot?.querySelector('.voice-btn');
+    if (btn) {
+      btn.classList.toggle('listening', on);
+      btn.querySelector('.voice-label').textContent = on ? 'Stop' : 'Speak';
+      if (!on) btn.disabled = !!shadowFieldsDisabled(this);
+    }
+    this.dispatchEvent(new CustomEvent('gh-feedback:voice', { bubbles: true, composed: true, detail: { listening: on } }));
   }
 
   _resetForm() {
@@ -1159,6 +1492,7 @@ class GhFeedback extends HTMLElement {
     const submitBtn = shadow.querySelector('.submit-btn');
 
     this._submitId++;
+    this._abortVoice();
     this._clearScreenshot();
     const note = shadow.querySelector('.link-note');
     if (note) note.remove();
@@ -1203,6 +1537,9 @@ class GhFeedback extends HTMLElement {
     shadow.querySelector('#ghf-desc').disabled = disabled;
     shadow.querySelectorAll('.type-pill').forEach(p => p.disabled = disabled);
     shadow.querySelectorAll('.severity-pill').forEach(p => p.disabled = disabled);
+    const voice = shadow.querySelector('.voice-btn');
+    if (voice) voice.disabled = disabled;
+    if (disabled) this._abortVoice();
   }
 
   async _handleSubmit(event) {
@@ -1211,8 +1548,9 @@ class GhFeedback extends HTMLElement {
     const descTextarea = shadow.querySelector('#ghf-desc');
     const submitBtn = shadow.querySelector('.submit-btn');
 
-    const title = titleInput.value.trim();
     const description = descTextarea.value.trim();
+    // An empty title comes from the description: only both empty is refused.
+    const title = titleInput.value.trim() || titleFromText(description);
     const repo = this._parseRepo();
     const endpoint = this.getAttribute('endpoint');
     const token = this.token;
@@ -1267,20 +1605,39 @@ class GhFeedback extends HTMLElement {
     if (typeof this.getContext === 'function') {
       try { context = this.getContext(); } catch { /* ignore errors in user callback */ }
     }
-    if (context) payload.context = context;
+    // Clipped as the bundled Worker clips it, so a long one never makes the report too big to send.
+    if (context && typeof context === 'object') {
+      try { payload.context = fitContext(context); } catch { /* details that can't be read are left out */ }
+    }
 
     const id = this._submitId;
     const abort = this._abort = new AbortController();
+    // The screenshot taken as the form opened, unless removed; never holds the report up long.
+    let upload = null;
+    if (this._sendsScreenshot() && this._shot && !this._shotRemoved) {
+      const shot = this._shot;
+      try {
+        const blob = await Promise.race([shot, new Promise(r => setTimeout(() => r(null), 1500))]);
+        upload = blob ? await toUploadBlob(blob) : null;
+      } catch { /* sent without it */ }
+      if (id !== this._submitId) return; // closed or reset meanwhile
+    }
     try {
       let response;
       if (mode === 'proxy') {
-        // Proxy mode
-        response = await fetch(endpoint, {
-          method: 'POST',
-          signal: abort.signal,
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ ...payload, repo })
-        });
+        // Proxy mode: JSON, or with a screenshot a form (the JSON as "report", the picture as a file).
+        const report = JSON.stringify({ ...payload, repo });
+        const send = (withShot) => {
+          if (!withShot) return fetch(endpoint, { method: 'POST', signal: abort.signal, headers: { 'Content-Type': 'application/json' }, body: report });
+          const form = new FormData();
+          form.append('report', report);
+          form.append('screenshot', upload, 'screenshot.jpg');
+          return fetch(endpoint, { method: 'POST', signal: abort.signal, body: form });
+        };
+        response = await send(!!upload);
+        // A backend that won't take the picture (an older worker, one without room for
+        // it) refuses before filing anything: the report goes again without it.
+        if (upload && response.status >= 400 && response.status < 500 && response.status !== 429) response = await send(false);
       } else {
         // Direct mode
         let labels = [...payload.labels];
@@ -1336,7 +1693,7 @@ class GhFeedback extends HTMLElement {
       const issueNumber = data.issueNumber ?? data.number;
       const issueUrl = data.issueUrl ?? data.html_url;
 
-      this._onSuccess(issueNumber, issueUrl);
+      this._onSuccess(issueNumber, issueUrl, data.private === true);
 
     } catch (err) {
       if (id !== this._submitId) return; // aborted by close, or stale
@@ -1492,6 +1849,7 @@ class GhFeedback extends HTMLElement {
     done.type = 'button';
     done.className = 'submit-btn done-btn';
     done.textContent = 'Done';
+    done.dataset.closes = '';
     done.addEventListener('click', () => this._close());
     note.append(done);
 
@@ -1507,7 +1865,7 @@ class GhFeedback extends HTMLElement {
     }));
   }
 
-  _onSuccess(issueNumber, issueUrl) {
+  _onSuccess(issueNumber, issueUrl, isPrivate = false) {
     const shadow = this.shadowRoot;
     const formView = shadow.querySelector('.form-view');
     const successMsg = shadow.querySelector('.success-msg');
@@ -1517,13 +1875,18 @@ class GhFeedback extends HTMLElement {
     successMsg.style.display = 'block';
     shadow.querySelector('.check').style.display = '';
     successText.textContent = '';
-    successText.append('Issue filed! ');
-    const link = document.createElement('a');
-    link.href = issueUrl;
-    link.target = '_blank';
-    link.rel = 'noopener';
-    link.textContent = `#${issueNumber}`;
-    successText.append(link);
+    if (isPrivate) {
+      // A private repo: the reporter couldn't open the issue, so no link.
+      successText.append('Thanks, it\'s been sent.');
+    } else {
+      successText.append('Issue filed! ');
+      const link = document.createElement('a');
+      link.href = issueUrl;
+      link.target = '_blank';
+      link.rel = 'noopener';
+      link.textContent = `#${issueNumber}`;
+      successText.append(link);
+    }
 
     // Dispatch filed event
     this.dispatchEvent(new CustomEvent('gh-feedback:filed', {

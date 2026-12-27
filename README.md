@@ -12,7 +12,7 @@ A mobile-first HTML5 game where you place ramps to keep a rolling pomegranate fr
 2. Big drops trigger bounces for bonus points - chain them for combos!
 3. Survive as long as possible as speed increases
 
-Found a bug? Press Ctrl+Shift+F, or pick 'Report a bug' (you'll need a GitHub account).
+Found a bug? Press Ctrl+Shift+F, hold Create on a controller for a second, or pick 'Report a bug'.
 
 ## Features
 

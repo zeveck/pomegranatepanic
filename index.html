@@ -264,36 +264,21 @@
             #report-btn { min-height: 44px; }
             html:not(.pc) #report-btn .keys { display: none; }
         }
-
-        /* The bug report form: let players select and type in it */
-        gh-feedback { -webkit-user-select: text; user-select: text; touch-action: auto; }
     </style>
+    <script src="vendor/report.js"></script>
 </head>
 <body class="on-title">
     <canvas id="game"></canvas>
     <a id="link-site" class="title-link" href="https://synapticnoise.com/">synapticnoise.com</a>
     <a id="link-github" class="title-link" href="https://github.com/zeveck/pomegranatepanic" target="_blank" rel="noopener" title="Pomegranate Panic on GitHub: how it was made" aria-label="Pomegranate Panic on GitHub: how it was made">GitHub</a>
     <button id="report-btn" type="button" aria-label="Report a bug" aria-keyshortcuts="Control+Shift+F">Report a bug<span class="keys">Ctrl+Shift+F</span></button>
-    <gh-feedback id="report" trigger="none" repo="zeveck/pomegranatepanic" template="bug.yml"
-      types="bug,feature" theme="dark" color="#c41e3a"></gh-feedback>
-    <script>
-        // Ctrl+Shift+F opens the bug report from anywhere (kept separate from
-        // the game's code, so an error there can't stop it)
-        addEventListener('keydown', (e) => {
-            if (!e.ctrlKey || !e.shiftKey || e.altKey || e.metaKey || e.key.toLowerCase() !== 'f') return;
-            const fb = document.getElementById('report');
-            if (!fb?.getAttribute('repo') || document.activeElement === fb) return;
-            e.preventDefault();
-            e.stopImmediatePropagation();
-            try { window.reportShortcut?.(); } catch {}   // the game pauses, if it still can
-            fb.open();
-        }, true);
-    </script>
+    <gh-feedback id="report" trigger="none" repo="zeveck/pomegranatepanic" template="bug.yml" voice gamepad
+      endpoint="https://gamegen-feedback.royal-firefly-5112.workers.dev/feedback" send-screenshot labels="player-report"
+      heading="Report a bug" types="bug,feature" theme="dark" color="#c41e3a"></gh-feedback>
     <script>
         // The bug report form, while it's open: the game ignores input and stands still
-        const reportEl = () => document.getElementById('report');
-        const reportOpen = () => { const fb = reportEl(); return !!fb && (document.activeElement === fb || fb.isOpen === true); };
-        const inReport = (e) => { const fb = reportEl(); return !!fb && !!e.composedPath?.().includes(fb); };
+        const reportOpen = () => !!window.gameReport?.isOpen();
+        const inReport = (e) => !!e.composedPath?.().some(n => n.id === 'report');
 
         // Title screen links and the report button: keep their taps and clicks away from the game
         // (and from the document-wide touch blockers below, so they still open)
@@ -587,7 +572,7 @@
         }
 
         function placeRamp(x, y) {
-            if (paused) { paused = false; return; } // A press while paused only resumes
+            if (paused) { resume(); return; } // A press while paused only resumes
             if (gameState !== 'playing' || !nextRamp) return;
 
             // Convert screen coordinates to world coordinates
@@ -2296,9 +2281,9 @@
             'link-github': { up: 'go', left: 'link-site' },
         };
         const PAD_NAMES = {
-            ps: { bottom: '✕', options: 'Options' },
-            xbox: { bottom: 'A', options: 'Menu' },
-            nintendo: { bottom: 'B', options: '+' },
+            ps: { bottom: '✕', options: 'Options', create: 'Create' },
+            xbox: { bottom: 'A', options: 'Menu', create: 'View' },
+            nintendo: { bottom: 'B', options: '+', create: '−' },
         };
         const pad = {
             on: false, // the controller is what the player last used
@@ -2308,6 +2293,14 @@
             focus: 'go', screen: null, waitLetGo: false,
         };
         let paused = false; // by the controller: true, or 'lost' if it came unplugged
+        function pause(why = true) {
+            window.gameReport?.snapshot(); // The canvas still shows the game: a report's picture
+            paused = why;
+        }
+        function resume() {
+            paused = false;
+            window.gameReport?.resumed();
+        }
 
         function padOff() {
             if (!pad.on) return;
@@ -2315,24 +2308,39 @@
             ghostPosition = null;
             canvas.style.cursor = '';
         }
-        addEventListener('pointerdown', padOff, true);
+        addEventListener('pointerdown', () => { if (!reportOpen()) padOff(); }, true);
         // (Hiding the pointer can send a "move" that went nowhere)
-        addEventListener('pointermove', (e) => { if (e.movementX || e.movementY) padOff(); }, true);
+        addEventListener('pointermove', (e) => { if ((e.movementX || e.movementY) && !reportOpen()) padOff(); }, true);
         addEventListener('keydown', (e) => {
             if (e.ctrlKey || e.metaKey || e.altKey || e.key === 'Shift') return;
+            if (inReport(e) || reportOpen()) return;
             padOff();
-            if (paused && !inReport(e) && !reportOpen()) {
-                paused = false;
+            if (paused) {
+                resume();
                 e.stopImmediatePropagation(); // A key only resumes
             }
         }, true);
 
+        // The controller in use: the last one with a button down or a stick moved, else the first. A browser can
+        // list one controller twice, the first a copy that never changes.
+        let padIndex = null;
+        const lastAxes = {};
+        function activePad() {
+          let pads = [];
+          try { pads = [...(navigator.getGamepads?.() || [])].filter(p => p?.connected); } catch { /* not allowed here */ }
+          // A stick counts when it moves, not where it rests (one can rest off-centre).
+          const used = pads.find(p => p.buttons.some(b => b.pressed)
+            || p.axes.some((a, i) => Math.abs(a - (lastAxes[p.index]?.[i] ?? a)) > 0.5));
+          for (const p of pads) if (!lastAxes[p.index] || p === used) lastAxes[p.index] = [...p.axes];
+          if (used) padIndex = used.index;
+          return pads.find(p => p.index === padIndex) || pads[0] || null;
+        }
+
         // Every frame: read the controller, then do what was pressed
         function updatePad() {
-            let p = null;
-            try { p = [...(navigator.getGamepads?.() || [])].find(q => q && q.connected); } catch {}
+            const p = activePad();
             if (!p) {
-                if (pad.on && gameState === 'playing') paused = 'lost';
+                if (pad.on && gameState === 'playing') { if (paused) paused = 'lost'; else pause('lost'); }
                 padOff();
                 pad.connected = false;
                 return;
@@ -2378,8 +2386,7 @@
             }
             if (!pad.on) return;
 
-            if (reportOpen()) { // The form needs a keyboard: the controller only closes it
-                if (pressed.includes(PAD_BACK)) reportEl().close();
+            if (reportOpen()) { // The form reads the controller itself
                 pad.waitLetGo = true;
                 return;
             }
@@ -2393,8 +2400,8 @@
                 const m = 20 * scale;
                 ghostPosition = { x: width / 2 + pad.x * (width / 2 - m), y: height / 2 + pad.y * (height / 2 - m) };
                 for (const i of pressed) {
-                    if (i === PAD_OPTIONS) paused = !paused;
-                    else if (i === PAD_BACK) paused = false;
+                    if (i === PAD_OPTIONS) { if (paused) resume(); else pause(); }
+                    else if (i === PAD_BACK) resume();
                     else if (PAD_PLACE.includes(i)) placeRamp(ghostPosition.x, ghostPosition.y);
                 }
                 return;
@@ -2462,7 +2469,10 @@
             ctx.font = `bold ${48 * scale}px Arial`;
             ctx.fillText('PAUSED', width / 2, height / 2 - 30 * scale);
             ctx.font = `${18 * scale}px Arial`;
-            if (pad.on) drawPadText('Press {bottom} to carry on', width / 2, height / 2 + 20 * scale, 18 * scale);
+            if (pad.on) {
+                drawPadText('Press {bottom} to carry on', width / 2, height / 2 + 20 * scale, 18 * scale);
+                if (window.gameReport?.shown()) drawPadText('Hold {create}: report a bug', width / 2, height / 2 + 90 * scale, 14 * scale);
+            }
             else ctx.fillText('Click, tap or press a key to carry on', width / 2, height / 2 + 20 * scale);
             if (paused === 'lost' && !pad.connected) {
                 ctx.fillStyle = '#FFD700';
@@ -2500,41 +2510,23 @@
         initFireParticles(); // Initialize fire for title screen background
         requestAnimationFrame(gameLoop);
 
-        // Bug reports ("Report a bug" button, or Ctrl+Shift+F)
+        // Bug reports ("Report a bug" button, Ctrl+Shift+F, or holding Create): the rest is vendor/report.js
         (() => {
-            const fb = reportEl();
-            if (!fb) return;
-            const btn = document.getElementById('report-btn');
-            if (!fb.getAttribute('repo')) { btn.remove(); return; }
-            btn.addEventListener('click', () => fb.open());
-
-            // The picture sent with the report: the canvas as it is (the form
-            // isn't drawn on it, and the game stops drawing while it's open)
-            fb.getScreenshot = () => new Promise((r) => canvas.toBlob(r, 'image/png'));
-            // No pause in this game: the loop above stands still while the form is open
-            window.reportShortcut = () => {};
-
-            const errors = [];
-            const keep = (m) => { errors.push(String(m).replace(/\s+/g, ' ').slice(0, 200)); errors.splice(0, errors.length - 5); };
-            addEventListener('error', (e) => keep(e.message));
-            addEventListener('unhandledrejection', (e) => keep(e.reason?.message ?? e.reason));
-            const flat = (v) => String(v).replace(/\s+/g, ' ');
-            fb.getContext = () => ({
-                game: 'Pomegranate Panic',
-                version: VERSION,
-                address: location.origin + location.pathname,
-                updated: document.lastModified,
-                build: window.desktop ? `desktop app (${window.desktop.platform})` : 'web',
-                browser: navigator.userAgent,
-                screen: `${innerWidth}x${innerHeight} @${devicePixelRatio}x`,
-                state: flat(JSON.stringify({
-                    screen: gameState, score, time: Math.round(gameTime), speed: +speedMultiplier.toFixed(2),
+            const report = window.gameReport, btn = document.getElementById('report-btn');
+            report?.setup({
+                game: 'Pomegranate Panic', key: 'pomegranate-panic', visibility: 'on',
+                state: () => ({
+                    version: VERSION, screen: gameState, score, time: Math.round(gameTime), speed: +speedMultiplier.toFixed(2),
                     seeds: collectedSeeds, golden: isGoldenPom, combo: comboCount, falling: fallingIntoFire,
-                    controller: pad.connected ? pad.id : undefined,
-                })),
-                errors: errors.join(' | ') || 'none',
+                    input: pad.on ? 'controller' : 'pointer', controller: pad.connected ? pad.id : undefined,
+                }),
+                // The loop above stands still while the form is open; only a controller has a pause to come back to
+                pause: () => { if (pad.on && gameState === 'playing' && !paused) pause(); },
+                grab: () => new Promise((r) => canvas.toBlob(r, 'image/png')),
+                releaseAll: () => { ghostPosition = null; },
             });
-            if (window.desktop) fb.openLink = (url) => { window.open(url, '_blank'); return true; };
+            if (!report?.shown()) { btn.remove(); return; }
+            btn.addEventListener('click', () => report.open());
         })();
     </script>
     <script type="module" src="vendor/gh-feedback.js" data-optional></script>

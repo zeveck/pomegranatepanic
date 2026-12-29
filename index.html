@@ -1091,12 +1091,12 @@
             bonusScore += seedBonus;
 
             // Visual feedback - floating text showing progress and points
-            const screenY = seed.y - cameraY;
-            addFloatingText(seed.x, screenY - 40, `SEED ${collectedSeeds}/6`);
-            addFloatingText(seed.x, screenY - 20, `+${seedBonus}`);
+            // (texts are kept by their place in the world: drawing them takes the camera off)
+            addFloatingText(seed.x, seed.y - 40, `SEED ${collectedSeeds}/6`);
+            addFloatingText(seed.x, seed.y - 20, `+${seedBonus}`);
 
             // Create sparkle burst effect
-            createSeedCollectEffect(seed.x, screenY);
+            createSeedCollectEffect(seed.x, seed.y);
 
             // Remove the seed
             seeds.splice(index, 1);
@@ -1128,8 +1128,8 @@
             isGoldenPom = true;
 
             // Big celebratory floating texts
-            addFloatingText(pom.x, pom.y - cameraY - 60, 'GOLDEN POM!');
-            addFloatingText(pom.x, pom.y - cameraY - 30, '2x POINTS!');
+            addFloatingText(pom.x, pom.y - 60, 'GOLDEN POM!');
+            addFloatingText(pom.x, pom.y - 30, '2x POINTS!');
         }
 
         // Floating text functions for bonus points display
